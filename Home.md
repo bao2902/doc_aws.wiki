@@ -1,4 +1,73 @@
-# Governance
+
+## Data Mesh
+
+Here is a concrete example of **4B + 4E**—an AWS **data mesh** for a financial company where two domain teams (**Payments** and **Risk**) publish data products to **Amazon S3**, catalog and transform them with **AWS Glue**, govern access centrally with **AWS Lake Formation** (using LF-tags and cross-account sharing), and query them with **Amazon Athena**.
+
+### 1. Account & Domain Layout
+
+* **Producer Account — Payments (`111122223333`):** Owns `s3://fin-mesh-payments-1111/ledger_events/` and Glue ETL jobs.
+* **Governance / Catalog Hub (or Central LF-Tag Owner):** Defines taxonomy tags like `domain=payments`, `sensitivity=restricted`.
+* **Consumer Account — Risk Analytics (`444455556666`):** Queries shared tables in **Athena** without copying S3 buckets.
+
+### 2. Tag-Based Governance in Lake Formation (CLI)
+
+Instead of wiring one-off IAM/table grants per domain, tag the cataloged table and grant `SELECT` via **LF-tags** (including cross-account sharing through AWS RAM):
+
+```bash
+# 1. Create an LF-tag for the Payments domain
+aws lakeformation create-lf-tag \
+  --tag-key "domain" \
+  --tag-values "payments" "risk"
+
+# 2. Attach the tag to the Glue Data Catalog table
+aws lakeformation add-lf-tags-to-resource \
+  --resource '{"Table": {"DatabaseName": "payments_mesh", "Name": "ledger_events"}}' \
+  --lf-tags '[{"TagKey": "domain", "TagValues": ["payments"]}]'
+
+# 3. Grant Risk analysts SELECT access via LF-Tag policy
+aws lakeformation grant-permissions \
+  --principal '{"DataLakePrincipalIdentifier": "arn:aws:iam::666677778888:role/RiskAnalystRole"}' \
+  --resource '{"LFTagPolicy": {"ResourceType": "TABLE", "Expression": [{"TagKey": "domain", "TagValues": ["payments"]}]}}' \
+  --permissions '["SELECT"]'
+
+```
+
+### 3. Domain ETL & Cataloging (AWS Glue)
+
+A Glue ETL job writes partitioned Parquet data products to S3 and updates the Data Catalog:
+
+```python
+# Inside the Payments Glue ETL job
+output_path = "s3://fin-mesh-payments-1111/curated/ledger_events/"
+
+(
+    curated_df.write.mode("overwrite")
+    .partitionBy("event_date", "currency")
+    .parquet(output_path)
+)
+
+```
+
+### 4. Self-Serve Analysis in Amazon Athena
+
+In the consumer account, a Risk analyst runs SQL directly against the governed mesh table—Lake Formation enforces column/row/tag rules at query time:
+
+```sql
+SELECT
+  currency,
+  COUNT(*) AS txn_count,
+  SUM(amount_usd) AS total_volume_usd
+FROM payments_mesh.ledger_events
+WHERE event_date >= DATE '2026-12-01'
+GROUP BY currency
+ORDER BY total_volume_usd DESC;
+
+```
+
+### Why This Matches the Mesh Pattern
+
+* **Decentralized ownership, centralized guardrails:** Each domain controls its own Glue pipelines and S3 prefixes, while Lake Formation enforces consistent access policies across accounts.
+* **No data duplication:** Consumers query S3 in place with Athena instead of ETL-ing copies into separate warehouses.
 
 ## AWS Data Exchange API data set
 
