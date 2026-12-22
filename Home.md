@@ -1,4 +1,92 @@
 
+## Amazon S3 event notification
+
+Here is a concrete example of **10A**—configuring an **Amazon S3 event notification** on `s3:ObjectCreated:*` with a `.csv` suffix filter so an **AWS Lambda** function converts uploaded CSV files into **Apache Parquet**.
+
+### 1. Grant S3 Permission to Invoke Lambda (AWS CLI)
+
+Before wiring the notification, give the S3 bucket permission to invoke your function (pinning `--source-account` prevents confused-deputy issues):
+
+```bash
+aws lambda add-permission \
+  --function-name "csv-to-parquet-fn" \
+  --statement-id "AllowS3CsvUploadInvoke" \
+  --action "lambda:InvokeFunction" \
+  --principal "s3.amazonaws.com" \
+  --source-arn "arn:aws:s3:::company-data-lake" \
+  --source-account "111122223333"
+
+```
+
+### 2. Configure the `.csv` Event Notification (AWS CLI)
+
+Target only `raw/` uploads ending in `.csv` so the converted Parquet output in `curated/` never retriggers the function:
+
+```bash
+aws s3api put-bucket-notification-configuration \
+  --bucket "company-data-lake" \
+  --notification-configuration '{
+    "LambdaFunctionConfigurations": [
+      {
+        "Id": "ConvertCsvUploadsToParquet",
+        "LambdaFunctionArn": "arn:aws:lambda:us-east-1:111122223333:function:csv-to-parquet-fn",
+        "Events": ["s3:ObjectCreated:*"],
+        "Filter": {
+          "Key": {
+            "FilterRules": [
+              {"Name": "prefix", "Value": "raw/"},
+              {"Name": "suffix", "Value": ".csv"}
+            ]
+          }
+        }
+      }
+    ]
+  }'
+
+```
+
+### 3. Lambda Handler (Python)
+
+Reads the uploaded CSV from `/tmp` (or streamed via `boto3`), writes Parquet to the `curated/` prefix, and keeps the input/output prefixes separated:
+
+```python
+import os
+import urllib.parse
+import boto3
+import pandas as pd
+
+s3 = boto3.client("s3")
+
+
+def lambda_handler(event, context):
+    for record in event.get("Records", []):
+        bucket = record["s3"]["bucket"]["name"]
+        key = urllib.parse.unquote_plus(record["s3"]["object"]["key"])
+
+        if not key.lower().endswith(".csv"):
+            continue
+
+        local_csv = "/tmp/input.csv"
+        local_parquet = "/tmp/output.parquet"
+
+        s3.download_file(bucket, key, local_csv)
+        df = pd.read_csv(local_csv)
+        df.to_parquet(local_parquet, index=False)
+
+        out_key = key.replace("raw/", "curated/", 1)
+        out_key = os.path.splitext(out_key)[0] + ".parquet"
+
+        s3.upload_file(local_parquet, bucket, out_key)
+
+    return {"status": "ok"}
+
+```
+
+### Exam & Production Caveats
+
+* **Memory & `/tmp` limits:** Lambda works well for small-to-moderate CSVs; for multi-GB files or heavy schemas, hand off to AWS Glue or ECS/Batch.
+* **Async retries:** S3 invokes Lambda asynchronously—configure a DLQ or SQS destination on the function so failed conversions aren't silently dropped after retries.
+
 ## AWS Glue Flex Job
 
 Here is a concrete example of **9A**—configuring a daily **AWS Glue** Spark ETL job to use the **FLEX** execution class so it trades strict start/finish timing for lower DPU-hour costs.
