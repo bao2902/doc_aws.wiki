@@ -1,4 +1,79 @@
 
+## AWS Lambda layer
+
+Here is a concrete example of **5B**—packaging a shared Python data-formatting module into an **AWS Lambda layer** and attaching it to multiple ingestion/ETL Lambda functions.
+
+### 1. Layer Folder Structure
+
+For Python runtimes, Lambda extracts layers under `/opt`, so put shared code under `python/` (for example, `python/formatter.py`):
+
+```text
+formatting-layer/
+└── python/
+    └── formatter.py
+
+```
+
+### 2. Shared Formatting Script (`python/formatter.py`)
+
+```python
+from datetime import datetime, timezone
+
+
+def normalize_event(record: dict) -> dict:
+    """Standardize timestamps and currency codes across ingestion Lambdas."""
+    raw_ts = record.get("timestamp")
+    dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return {
+        "event_id": str(record["event_id"]).strip(),
+        "event_ts_utc": dt.isoformat(),
+        "currency": str(record.get("currency", "USD")).upper(),
+        "amount": round(float(record["amount"]), 2),
+    }
+
+```
+
+### 3. Build, Publish, and Attach (AWS CLI)
+
+```bash
+# 1. Zip the layer directory
+zip -r formatting-layer.zip python/
+
+# 2. Publish a new immutable Lambda layer version
+aws lambda publish-layer-version \
+  --layer-name data-formatting-layer \
+  --description "Shared event normalization helpers" \
+  --zip-file fileb://formatting-layer.zip \
+  --compatible-runtimes python3.12 python3.13
+
+# 3. Attach the layer version to multiple Lambda functions
+for fn in ingest-clickstream-fn ingest-billing-fn ingest-mobile-fn; do
+  aws lambda update-function-configuration \
+    --function-name "$fn" \
+    --layers "arn:aws:lambda:us-east-1:111122223333:layer:data-formatting-layer:1"
+done
+
+```
+
+### 4. Using the Layer Inside a Lambda Function
+
+Because `/opt/python` is automatically on Python's `sys.path`, each function just imports the module directly:
+
+```python
+from formatter import normalize_event
+
+
+def lambda_handler(event, context):
+    formatted = [normalize_event(item) for item in event.get("records", [])]
+    return {"formatted_count": len(formatted), "sample": formatted[:1]}
+
+```
+
+### Exam & Real-World Caveat
+
+* **Exam answer:** Lambda layers are the right construct for centralizing shared helper code across functions.
+* **Production reality:** Layer versions are immutable, so publishing version `2` still requires updating the functions' layer ARN—ideally via IaC (CloudFormation, Terraform, CDK) or CI/CD rather than manual loops.
+
 ## Data Mesh
 
 Here is a concrete example of **4B + 4E**—an AWS **data mesh** for a financial company where two domain teams (**Payments** and **Risk**) publish data products to **Amazon S3**, catalog and transform them with **AWS Glue**, govern access centrally with **AWS Lake Formation** (using LF-tags and cross-account sharing), and query them with **Amazon Athena**.
