@@ -1,4 +1,62 @@
 
+## AWS Glue Flex Job
+
+Here is a concrete example of **9A**—configuring a daily **AWS Glue** Spark ETL job to use the **FLEX** execution class so it trades strict start/finish timing for lower DPU-hour costs.
+
+### 1. Create a Flex Job (AWS CLI)
+
+Set `--execution-class FLEX` on `create-job` so every scheduled run defaults to Flex capacity, and give it enough `--timeout` headroom for queuing/retries:
+
+```bash
+aws glue create-job \
+  --name "daily-ledger-rollup-flex" \
+  --role "arn:aws:iam::111122223333:role/GlueETLRole" \
+  --glue-version "4.0" \
+  --execution-class "FLEX" \
+  --worker-type "G.1X" \
+  --number-of-workers 10 \
+  --max-retries 2 \
+  --timeout 240 \
+  --default-arguments '{"--enable-auto-scaling": "true", "--job-bookmark-option": "job-bookmark-enable"}' \
+  --command '{"Name": "glueetl", "ScriptLocation": "s3://company-glue-scripts/daily_ledger_rollup.py", "PythonVersion": "3"}'
+
+```
+
+### 2. Trigger a One-Off Run With Flex (or Override)
+
+You can also specify `--execution-class FLEX` on a single run via `start-job-run`:
+
+```bash
+aws glue start-job-run \
+  --job-name "daily-ledger-rollup-flex" \
+  --execution-class "FLEX" \
+  --timeout 300
+
+```
+
+### 3. Schedule It With a Generous Buffer
+
+Pair the job with a daily schedule that has plenty of slack before any morning consumers expect the output (for example, `cron(0 0 * * ? *)` for a job that normally finishes in under an hour).
+
+### 4. Make the Spark Write Idempotent
+
+Because Flex draws from spare capacity and can experience startup queues or worker reclamation/retries, avoid blind appends to unguarded prefixes:
+
+```python
+(
+    curated_df.write.mode("overwrite")
+    .option("partitionOverwriteMode", "dynamic")
+    .partitionBy("event_date")
+    .parquet("s3://company-analytics-lake/curated/daily_ledger_rollup/")
+)
+
+```
+
+### Exam & Real-World Caveats
+
+* **Supported scope:** Flex applies to Spark `glueetl` jobs (Glue 3.0+ with `G.1X`/`G.2X` workers)—not Python Shell, streaming, or Ray jobs.
+* **Timeout & SLA tuning:** Set `--timeout` well above normal runtime so startup queuing doesn't cause false timeouts, and keep **STANDARD** for tight SLAs or short jobs where queue wait dominates runtime.
+
 ## Tagged Amazon Athena workgroups
 
 Here is a concrete example of **8B**—isolating Athena query execution, cost controls, and query history across two teams (**Finance** and **Marketing**) in the same AWS account using **tagged Amazon Athena workgroups** and **ABAC (tag-based) IAM policies**.
