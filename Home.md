@@ -1,5 +1,67 @@
 # Governance
 
+## AWS Data Exchange API data set
+
+Here is a concrete example of **3A**—pulling third-party audience/preference signals from an **AWS Data Exchange** API data set and feeding them into a media recommendation analytics pipeline with minimal glue code.
+
+### 1. Prerequisites
+
+* Subscribe to a third-party API product in **AWS Data Exchange** so the data set, revision, and asset IDs appear under your entitled data.
+* Grant your ingestion role (e.g., AWS Lambda, ECS, or MWAA/Glue) permission to call `dataexchange:SendApiAsset` (and `s3:PutObject` if landing responses in your S3 lake).
+
+### 2. Calling the API Asset (Python / `boto3`)
+
+For API-backed Data Exchange assets, AWS proxies your request through `send_api_asset` using your IAM credentials—no custom vendor API keys or bespoke SFTP/ETL connectors required:
+
+```python
+import json
+import boto3
+
+dx = boto3.client("dataexchange", region_name="us-east-1")
+s3 = boto3.client("s3", region_name="us-east-1")
+
+response = dx.send_api_asset(
+    DataSetId="8d494cba5e4720e5f6072e280daf70a8",
+    RevisionId="b655d5be3da04fcbdca21a5a2932d789",
+    AssetId="8550cfab16b444a794402f2c3f11eae1",
+    Method="POST",
+    Path="/v1/audience-affinity",
+    QueryStringParameters={"region": "US"},
+    Body=json.dumps({"cohort_ids": ["sci-fi-bingers", "doc-fans"]}),
+)
+
+# Land the JSON payload straight into your raw S3 analytics zone
+s3.put_object(
+    Bucket="media-recs-raw-lake",
+    Key="third_party/data_exchange/dt=2026-12-22/affinity.json",
+    Body=response["Body"].encode("utf-8"),
+)
+
+```
+
+### 3. Equivalent AWS CLI Call
+
+You can test the exact same integration from the command line:
+
+```bash
+aws dataexchange send-api-asset \
+  --data-set-id 8d494cba5e4720e5f6072e280daf70a8 \
+  --revision-id b655d5be3da04fcbdca21a5a2932d789 \
+  --asset-id 8550cfab16b444a794402f2c3f11eae1 \
+  --method POST \
+  --path "/v1/audience-affinity" \
+  --query-string-parameters "region=US" \
+  --body '{"cohort_ids":["sci-fi-bingers","doc-fans"]}'
+
+```
+
+### 4. Joining Into the Recommendation Platform
+
+Once `affinity.json` lands in `s3://media-recs-raw-lake/third_party/data_exchange/...`:
+
+1. Catalog it with an **AWS Glue** table (or query directly in **Athena** / **Redshift Spectrum**).
+2. Join `cohort_id` / `region` against your first-party watch-history features to enrich candidate ranking—while the provider handles dataset versioning and licensing inside Data Exchange.
+
 ## Row-Level Security
 
 Here is a concrete walkthrough of **2B**—using **AWS Lake Formation** to enforce country-level row access on a shared S3 customer data hub (`s3://retail-customer-hub/customers/`).
