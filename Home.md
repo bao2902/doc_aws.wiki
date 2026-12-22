@@ -1,4 +1,86 @@
 
+## Tagged Amazon Athena workgroups
+
+Here is a concrete example of **8B**—isolating Athena query execution, cost controls, and query history across two teams (**Finance** and **Marketing**) in the same AWS account using **tagged Amazon Athena workgroups** and **ABAC (tag-based) IAM policies**.
+
+### 1. Create Tagged Athena Workgroups (AWS CLI)
+
+```bash
+# Workgroup for Finance ad-hoc queries
+aws athena create-work-group \
+  --name "wg-finance-adhoc" \
+  --description "Isolated query history and limits for Finance" \
+  --tags Key=team,Value=finance Key=env,Value=prod \
+  --configuration '{
+    "ResultConfiguration": {
+      "OutputLocation": "s3://company-athena-results-1111/finance/"
+    },
+    "EnforceWorkGroupConfiguration": true,
+    "BytesScannedCutoffPerQuery": 53687091200
+  }'
+
+# Workgroup for Marketing ad-hoc queries
+aws athena create-work-group \
+  --name "wg-marketing-adhoc" \
+  --description "Isolated query history and limits for Marketing" \
+  --tags Key=team,Value=marketing Key=env,Value=prod \
+  --configuration '{
+    "ResultConfiguration": {
+      "OutputLocation": "s3://company-athena-results-1111/marketing/"
+    },
+    "EnforceWorkGroupConfiguration": true,
+    "BytesScannedCutoffPerQuery": 21474836480
+  }'
+
+```
+
+### 2. Tag-Based IAM Policy (Finance Analysts)
+
+Attach this policy to the Finance analyst role so they can only run queries and view query history inside workgroups tagged `team=finance`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowFinanceTaggedWorkGroupAccess",
+      "Effect": "Allow",
+      "Action": [
+        "athena:StartQueryExecution",
+        "athena:GetQueryExecution",
+        "athena:GetQueryResults",
+        "athena:StopQueryExecution",
+        "athena:ListQueryExecutions",
+        "athena:GetWorkGroup"
+      ],
+      "Resource": "arn:aws:athena:us-east-1:111122223333:workgroup/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/team": "finance"
+        }
+      }
+    }
+  ]
+}
+
+```
+
+### 3. Running a Query in That Workgroup
+
+```bash
+aws athena start-query-execution \
+  --work-group "wg-finance-adhoc" \
+  --query-string "SELECT currency, SUM(amount_usd) FROM finance_db.ledger GROUP BY 1;" \
+  --query-execution-context Database=finance_db \
+  --result-configuration OutputLocation=s3://company-athena-results-1111/finance/
+
+```
+
+### What This Achieves (and What It Doesn't)
+
+* **Isolated query history & settings:** Marketing analysts cannot list or inspect executions inside `wg-finance-adhoc`, and each workgroup enforces its own scan limit (`BytesScannedCutoffPerQuery`) and output prefix.
+* **Important caveat:** Workgroups do **not** replace data-plane security—still pair them with IAM/Lake Formation/S3 prefix permissions so users cannot query unauthorized S3 data directly.
+
 ## Redshift Data API
 
 Here is a concrete example of **7B**—executing a parameterized SQL query against **Amazon Redshift** from an application backend using the **Redshift Data API** (`redshift-data`), without managing JDBC drivers or persistent connection pools.
