@@ -1,4 +1,102 @@
 
+## AWS Glue workflow
+
+Here is a concrete example of **6B**—an **AWS Glue workflow** that crawls a Microsoft SQL Server table, transforms the extracted records, and lands the output in Amazon S3.
+
+### 1. Workflow Graph
+
+```text
+[Schedule Trigger: Daily 02:00 UTC]
+              │
+              ▼
+   [Crawler: mssql-orders-crawler]
+              │  (CRAWLER_SUCCEEDED)
+              ▼
+   [ETL Job: mssql-to-s3-orders-etl]
+              │  (JOB_SUCCEEDED)
+              ▼
+   [Crawler: s3-orders-parquet-crawler]
+
+```
+
+### 2. Prerequisites
+
+* An **AWS Glue JDBC connection** (`mssql-vpc-conn`) pointing to your Microsoft SQL Server endpoint, credentials (often via Secrets Manager), and VPC subnets/security group.
+* An IAM role for Glue with permissions for the JDBC connection, Glue Data Catalog, S3 read/write, and CloudWatch Logs.
+
+### 3. Create & Wire the Workflow (AWS CLI)
+
+```bash
+# 1. Create the Glue workflow
+aws glue create-workflow \
+  --name "mssql-to-s3-orders-workflow" \
+  --description "Crawl SQL Server orders, transform with Glue ETL, and write to S3"
+
+# 2. Create a scheduled trigger to start the crawler
+aws glue create-trigger \
+  --name "mssql-orders-start-trigger" \
+  --workflow-name "mssql-to-s3-orders-workflow" \
+  --type SCHEDULED \
+  --schedule "cron(0 2 * * ? *)" \
+  --actions '[{"CrawlerName": "mssql-orders-crawler"}]' \
+  --start-on-creation
+
+# 3. Create a conditional trigger to run the ETL job after the crawler succeeds
+aws glue create-trigger \
+  --name "mssql-orders-etl-trigger" \
+  --workflow-name "mssql-to-s3-orders-workflow" \
+  --type CONDITIONAL \
+  --predicate '{
+    "Logical": "AND",
+    "Conditions": [{
+      "LogicalOperator": "EQUALS",
+      "CrawlerName": "mssql-orders-crawler",
+      "CrawlState": "SUCCEEDED"
+    }]
+  }' \
+  --actions '[{"JobName": "mssql-to-s3-orders-etl"}]' \
+  --start-on-creation
+
+```
+
+### 4. Glue ETL Job Sketch (PySpark)
+
+Reads the cataloged SQL Server table using the Glue connection, normalizes columns, and writes partitioned Parquet to S3:
+
+```python
+import sys
+from awsglue.context import GlueContext
+from awsglue.utils import getResolvedOptions
+from pyspark.context import SparkContext
+
+args = getResolvedOptions(sys.argv, ["JOB_NAME"])
+glue_context = GlueContext(SparkContext.getOrCreate())
+spark = glue_context.spark_session
+
+# Read cataloged SQL Server table via Glue connection
+dyf = glue_context.create_dynamic_frame.from_catalog(
+    database="mssql_raw_db",
+    table_name="dbo_orders",
+    connection_options={"useConnectionProperties": "true"},
+    transformation_ctx="read_mssql_orders",
+)
+
+df = dyf.toDF().dropDuplicates(["order_id"])
+
+# Write curated Parquet files to S3
+(
+    df.write.mode("overwrite")
+    .partitionBy("order_date")
+    .parquet("s3://company-analytics-lake/curated/orders/")
+)
+
+```
+
+### Exam & Real-World Caveat
+
+* **Exam fit:** Glue workflows keep crawling, triggering, and ETL orchestration inside one native construct with no idle Airflow cluster costs.
+* **Production note:** For huge SQL Server tables, full JDBC crawls/reads can stress the source DB—pair the job with bookmarks, predicate pushdown, or CDC/replication if latency or source load becomes tight.
+
 ## AWS Lambda layer
 
 Here is a concrete example of **5B**—packaging a shared Python data-formatting module into an **AWS Lambda layer** and attaching it to multiple ingestion/ETL Lambda functions.
