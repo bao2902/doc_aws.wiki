@@ -1,4 +1,100 @@
 
+## Redshift Data API
+
+Here is a concrete example of **7B**—executing a parameterized SQL query against **Amazon Redshift** from an application backend using the **Redshift Data API** (`redshift-data`), without managing JDBC drivers or persistent connection pools.
+
+### 1. IAM & Auth Setup
+
+Your backend/Lambda role needs:
+
+* `redshift-data:ExecuteStatement`, `redshift-data:DescribeStatement`, and `redshift-data:GetStatementResult`.
+* Auth matching your target: either a **Secrets Manager** ARN (`SecretArn`) for cluster/workgroup credentials, or temporary IAM credential permissions (`redshift-serverless:GetCredentials` or `redshift:GetClusterCredentialsWithIAM`).
+
+### 2. Querying from Python (`boto3`)
+
+The Data API is asynchronous: submit with `execute_statement`, wait for `FINISHED` (or `FAILED`/`ABORTED`), then fetch the cached result set (retained for 24 hours) via `get_statement_result`.
+
+```python
+import time
+import boto3
+
+client = boto3.client("redshift-data", region_name="us-east-1")
+
+exec_resp = client.execute_statement(
+    WorkgroupName="trading-analytics-wg",  # or ClusterIdentifier="trading-cluster"
+    Database="finance_db",
+    Sql="""
+        SELECT symbol,
+               COUNT(*) AS trade_count,
+               SUM(notional_usd) AS volume_usd
+        FROM market.trades
+        WHERE trade_date = :trade_date
+        GROUP BY symbol
+        ORDER BY volume_usd DESC
+        LIMIT 20
+    """,
+    Parameters=[{"name": "trade_date", "value": "2026-12-22"}],
+)
+
+stmt_id = exec_resp["Id"]
+
+# Poll until terminal status
+while True:
+    desc = client.describe_statement(Id=stmt_id)
+    status = desc["Status"]
+    if status in ("FINISHED", "FAILED", "ABORTED"):
+        break
+    time.sleep(0.5)
+
+if status != "FINISHED":
+    raise RuntimeError(f"Query {stmt_id} ended with status={status}: {desc.get('Error')}")
+
+# Fetch result rows (paginate with NextToken if TotalNumRows is large)
+columns = [c["name"] for c in client.get_statement_result(Id=stmt_id)["ColumnMetadata"]]
+rows = []
+next_token = None
+
+while True:
+    kwargs = {"Id": stmt_id}
+    if next_token:
+        kwargs["NextToken"] = next_token
+    page = client.get_statement_result(**kwargs)
+    for record in page["Records"]:
+        row = {}
+        for col, field in zip(columns, record):
+            if field.get("isNull"):
+                row[col] = None
+            else:
+                row[col] = next(
+                    (field[k] for k in ("stringValue", "longValue", "doubleValue", "booleanValue", "blobValue") if k in field),
+                    None,
+                )
+        rows.append(row)
+    next_token = page.get("NextToken")
+    if not next_token:
+        break
+
+```
+
+### 3. Equivalent AWS CLI Check
+
+```bash
+STMT_ID=$(aws redshift-data execute-statement \
+  --workgroup-name trading-analytics-wg \
+  --database finance_db \
+  --sql "SELECT symbol, SUM(notional_usd) AS volume_usd FROM market.trades WHERE trade_date = '2026-12-22' GROUP BY 1 LIMIT 5;" \
+  --query "Id" --output text)
+
+aws redshift-data describe-statement --id "$STMT_ID"
+aws redshift-data get-statement-result --id "$STMT_ID"
+
+```
+
+### Practical Notes
+
+* For multi-statement transactions from a single call, use `batch_execute_statement` (and address sub-statements with `:2`, etc. in `get_statement_result`).
+* If you want CSV instead of JSON records, set `ResultFormat="CSV"` on `execute_statement` and read with `get_statement_result_v2`.
+
 ## AWS Glue workflow
 
 Here is a concrete example of **6B**—an **AWS Glue workflow** that crawls a Microsoft SQL Server table, transforms the extracted records, and lands the output in Amazon S3.
